@@ -4,43 +4,57 @@
 
 # 任务列表
 
-**读取 AstrBot 的未来定时任务，分区渲染为图片**
+**把 AstrBot 里排着的定时任务拉成一张图，谁建的、什么时候跑一目了然**
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A54.5-5865f2?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)](LICENSE)
 
 </div>
 
-![渲染效果](https://cdn.jsdelivr.net/gh/HoshimiSenya/astrbot_plugin_task_list@main/docs/preview.png)
+> **项目状态：稳定可用。** 单一职责，39 个测试覆盖。接口随 AstrBot 定时任务模块变化时可能需要适配。
 
-## ✨ 特性
+AstrBot 的定时任务散在各处：AI 通过 `future_task` 建的、WebUI 里手填的、插件自己注册的。想知道「接下来会跑什么、谁建的、会不会发错群」，以前只能翻日志。
 
-- 🗂 **分区展示**：按「一次性提醒」「循环提醒」分区排列，按下次执行时间升序
-- 🏷 **来源标注**：标注 AI 自建 / 用户自建 / 插件内置 / 插件自建
-- 📊 **双模输出**：默认渲染图片，可切换纯文本，渲染失败自动回退
-- ⚡ **指纹缓存**：内容未变化时直接复用上次渲染的图片
-- 🌏 **时区换算**：展示时间按配置时区换算，差异时自动标注
-- 🛡 **权限管控**：默认仅管理员可用，可开放给所有用户
+发一条 `/任务列表`，插件读出所有待执行任务，按「一次性」「循环」分区渲染成图片。
 
-## 🏷 来源判定
+<div align="center">
 
-| 标签 | 判定依据 | 说明 |
-| --- | --- | --- |
-| 插件内置 | `job_type == "basic"` | 插件静态注册的回调任务 |
-| AI 自建 | `payload["origin"] == "tool"` | 内置 `future_task` 工具创建 |
-| 用户自建 | `payload["origin"] == "api"` | WebUI 面板创建 |
-| 插件自建 | payload 中无 `origin` | 插件调用 `add_active_job` 且未标记来源 |
+<img src="https://cdn.jsdelivr.net/gh/HoshimiSenya/astrbot_plugin_task_list@main/docs/preview.png" alt="渲染效果">
 
-`origin` 自 cron 功能引入（v4.14.0）即存在，AstrBot 自身创建的任务均可判定。第三方插件如需被正确识别，可在 payload 中写入 `"origin": "plugin"`。
+</div>
 
-## 🚀 安装
+## 为什么用它
 
-### 方式一：插件市场（推荐）
+AstrBot 自带的任务管理在 WebUI 里，能看但不好扫——尤其当你想确认「某个 AI 建的提醒会不会明天准时发到对的群」。
 
-在 AstrBot 管理面板 → **插件** → **插件市场**，搜索 **“任务列表”** 并安装。
+- **分区排序**：一次性任务跑完就没了，最怕错过，所以排在循环任务前面，各自按下次执行时间升序。
+- **来源可辨**：标出 AI 自建 / 用户自建 / 插件内置 / 插件自建，排查「这任务谁塞进来的」不用猜。
+- **时区标注**：cron 按任务自身时区解释，展示按你配置的时区换算。不一致时会标注出来——跨时区部署时这是最容易搞错的地方。
 
-### 方式二：手动安装
+**它不做什么**：只读，不增删改任何任务；不接管调度，只是把 AstrBot 已有的任务列出来。
+
+## 前提
+
+| 项目 | 要求 |
+| --- | --- |
+| AstrBot | ≥ 4.5（4.x 系列） |
+| Pillow | AstrBot 自带，`requirements.txt` 也会装 |
+| `tzdata` | Windows 环境需要，`requirements.txt` 已含 |
+| 中文字体 | 需装 `fonts-noto-cjk` 或类似字体 |
+
+字体缺失时无法出图，会自动回退纯文本。
+
+## 快速开始
+
+**方法一：插件市场**
+
+管理面板 → **插件** → **插件市场**，搜索「任务列表」安装。
+
+**方法二：WebUI 上传**
+
+把插件目录压成 zip，在 WebUI →「插件管理」→ 从本地安装 / 上传里选中它，重载插件。
+
+**方法三：手动安装**
 
 ```bash
 cd AstrBot/data/plugins
@@ -48,49 +62,96 @@ git clone https://github.com/HoshimiSenya/astrbot_plugin_task_list
 pip install -r astrbot_plugin_task_list/requirements.txt
 ```
 
-重启 AstrBot，然后在管理面板启用插件。
-
-> 插件要求 **AstrBot 4.5 及以上（4.x 系列）**。  
-> 图片渲染依赖 Pillow（AstrBot 自带）；Windows 环境额外需要 `tzdata`（`requirements.txt` 已包含）；服务器需安装中文字体（如 `fonts-noto-cjk`），否则无法出图。
-
-## 💬 使用
-
-在聊天中发送：
+装好后：
 
 ```text
 /任务列表
 ```
 
-插件默认仅管理员可用；如需开放给所有用户，在管理面板中将「仅管理员可用」关闭。
+## 命令
 
-## ⚙️ 配置
+| 命令 | 说明 |
+| --- | --- |
+| `/任务列表` | 列出全部待执行任务，按分区渲染成图片 |
+
+命令**默认仅限 AstrBot 管理员**使用，由 `admin_only` 控制。关闭后所有用户可用。
+
+## 配置
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `output_mode` | string | `image` | 输出模式：image / text |
-| `image_cache` | bool | `true` | 内容未变化时复用上次渲染的图片 |
-| `cache_max_mb` | int | 32 | 缓存容量上限，按最久未使用淘汰；0 为不限制 |
-| `cache_ttl_hours` | int | 168 | 缓存有效期；0 为不过期 |
+| `output_mode` | string | `image` | `image` 出图，`text` 纯文本 |
+| `image_cache` | bool | `true` | 内容未变化时复用上次的图片 |
+| `cache_max_mb` | int | `32` | 缓存上限，按最久未使用淘汰；`0` 不限制 |
+| `cache_ttl_hours` | int | `168` | 缓存有效期；`0` 不过期 |
 | `admin_only` | bool | `true` | 仅管理员可用 |
-| `only_current_session` | bool | `false` | 仅显示当前会话的任务 |
-| `show_session` | bool | `false` | 显示任务所属会话 |
-| `show_description` | bool | `true` | 显示任务备注 |
+| `only_current_session` | bool | `false` | 只显示当前会话的任务 |
+| `show_session` | bool | `false` | 标注任务所属会话（umo） |
+| `show_description` | bool | `true` | 显示任务备注，过长截断 |
 | `timezone` | string | 空 | 展示用时区（IANA 名称），留空跟随系统 |
-| `render_scale` | int | 2 | 图片超采样倍数，1–4 |
+| `render_scale` | int | `2` | 超采样倍数 1–4 |
 
-## 📝 说明
+## 工作原理
 
-- **下次执行时间**优先从 APScheduler 读取实时值；数据库副本为异步回写，可能滞后
-- **时区**：cron 表达式按任务自身时区解释，展示时间按配置时区换算；不一致时在重复规则后标注任务时区
-- **缓存指纹**由任务数据、渲染参数、样式版本与字体路径共同决定，任一变化即重新渲染
-
-## 🧪 测试
-
-```bash
-python tests/test_task_list.py     # 纯逻辑单元测试，无需 AstrBot 环境
-python tests/test_end_to_end.py    # 端到端测试，使用最小框架桩
+```mermaid
+flowchart LR
+    A[/任务列表/] --> B[读 APScheduler 任务]
+    B --> C[判定来源与分区]
+    C --> D[时区换算与格式化]
+    D --> E{内容指纹}
+    E -- 命中 --> F[复用上次 PNG]
+    E -- 未命中 --> G[渲染并缓存]
+    F --> H[发送]
+    G --> H
 ```
 
-## 📄 许可证
+从 APScheduler 读实时任务列表（不用异步回写的数据库副本），判定来源与分区，按配置时区换算并格式化成展示文本，再渲染。内容未变化时复用上次的图。
+
+来源判定规则、时间语义与缓存指纹的构成见 [docs/BEHAVIOR.md](docs/BEHAVIOR.md)。
+
+## 安全与隐私
+
+- **权限**：`admin_only` 默认开启，只有 AstrBot 管理员能用。
+- **只读**：不修改、不删除任何任务，也不接管调度。
+- **会话可见性**：`show_session` 默认关闭。开启后图片会显示任务所属会话（umo），排查「任务发错群」时有用，但也会暴露群号等信息。
+
+## 常见问题
+
+<details>
+<summary><b>列表是空的</b></summary>
+
+说明当前没有待执行任务。一次性任务跑完会自删，停用的任务也不会列出。可以到 AstrBot 面板确认任务是否启用。
+</details>
+
+<details>
+<summary><b>图片没发出来，只收到文字</b></summary>
+
+说明渲染降级生效了。检查服务器是否装了中文字体，或看日志里的字体缺失提示。任务数据本身不受影响。
+</details>
+
+<details>
+<summary><b>时间和我预期差几小时</b></summary>
+
+cron 按任务自身时区解释，展示按 `timezone` 换算。两者不一致时图片里会标注任务时区。把 `timezone` 设成任务实际使用的时区即可对齐。
+</details>
+
+<details>
+<summary><b>第三方插件的任务标成「插件自建」</b></summary>
+
+说明该任务的 payload 里没有 `origin` 字段。插件无法区分具体是哪个插件创建的，所以统一标「插件自建」。可以让插件作者在 payload 写入 `"origin": "plugin"`。
+</details>
+
+## 测试
+
+```bash
+python tests/test_task_list.py     # 24 个纯逻辑用例，不需要 AstrBot
+python tests/test_end_to_end.py    # 15 个端到端用例，使用最小框架桩
+```
+
+合计 39 个用例，覆盖分区逻辑、来源标签、文本分组、时区换算、缓存命中与失效、渲染失败回退，以及「只注册一个命令」这类防回归断言。
+
+开发环境搭建与目录结构见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 许可证
 
 [MIT](LICENSE)
