@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import sys
 import tempfile
@@ -27,6 +29,7 @@ from astrbot_plugin_task_list.schedule import (  # noqa: E402
     short_session,
     source_label,
 )
+from astrbot_plugin_task_list.markdown import render_markdown  # noqa: E402
 from astrbot_plugin_task_list.text import render_text  # noqa: E402
 
 
@@ -217,6 +220,301 @@ def test_text_omits_empty_section() -> None:
     assert "【循环提醒】" in out2
 
 
+
+def test_markdown_structure() -> None:
+    """markdown 骨架：标题 -> 分割线 -> 分区 ## -> 任务 ### + 时间块引用。"""
+
+    out = render_markdown(_mixed_data())
+    assert out.startswith("# ") and "未来任务列表" in out.split("\n")[0]
+    assert "***" in out, "必须有分割线"
+    assert "## **・**一次性提醒" in out
+    assert "## **・**循环提醒" in out
+    # 分区顺序：一次性在前
+    assert out.index("一次性提醒") < out.index("循环提醒")
+    # 每条任务是三级标题，时间放在块引用里
+    assert "- [ ] " in out, "任务名要用任务列表复选框"
+    assert "\n\n> ⏰ **" in out, "块引用前必须有空行，否则客户端不渲染引用"
+    # 标题用全角空格右推做"居中"（行首空格会破坏标题识别，所以放在 # 之后）
+    assert out.startswith("# \u3000"), "标题要用全角空格右推"
+
+    # 不能用 QQ 客户端不渲染的语法
+    assert "| ---" not in out, "不能用表格"
+    assert "```" not in out, "不能用代码块"
+
+
+def test_markdown_escapes_user_content() -> None:
+    """用户内容里的 markdown 元字符要转义，日期里的连字符不能动。"""
+
+    data = TaskListData(
+        entries=[TaskEntry(name="测试*任务*名", next_run_text="12-04 周五 03:35")]
+    )
+    out = render_markdown(data)
+    assert "\\*" in out, out
+    assert "12-04" in out
+    assert "12\\-04" not in out
+
+
+def test_markdown_empty_state() -> None:
+    out = render_markdown(TaskListData())
+    assert "现在没有待执行的未来任务" in out
+
+
+def test_markdown_truncates_over_limit() -> None:
+    """超长内容要截断并明确告知，不能静默少条目。"""
+
+    entries = [
+        TaskEntry(name=f"任务{i}" + "很长的名字" * 20, next_run_text="12-04 周五 03:35")
+        for i in range(40)
+    ]
+    out = render_markdown(TaskListData(entries=entries))
+    assert len(out) <= 3800 + 90
+    assert "已截断" in out
+
+
+def test_markdown_unscheduled_tail() -> None:
+    """未排程任务放在卡片末尾，不打断任务列表。"""
+
+    data = TaskListData(
+        unscheduled=2,
+        entries=[TaskEntry(name="任务A", next_run_text="12-04 周五 03:35")],
+    )
+    out = render_markdown(data)
+    assert "另有 2 个任务已启用但暂未排程" in out
+    # 末尾提示要在所有任务之后
+    assert out.index("另有 2 个") > out.index("任务A")
+
+
+def test_media_upload_flow() -> None:
+    """素材上传三步：prepare -> PUT -> complete，返回 qqbot-media 引用。"""
+
+    import sys
+    import types
+
+    from astrbot_plugin_task_list import media
+
+    # 造一个最小的假 botpy，避免依赖真实 SDK。
+    fake_botpy = types.ModuleType("botpy")
+    fake_http = types.ModuleType("botpy.http")
+
+    class _Route:
+        def __init__(self, method, path, **kwargs):
+            self.method = method
+            self.path = path
+
+    fake_http.Route = _Route
+    fake_botpy.http = fake_http
+    sys.modules["botpy"] = fake_botpy
+    sys.modules["botpy.http"] = fake_http
+
+    calls: list[tuple[str, dict]] = []
+
+    class _HTTP:
+        async def request(self, route, **kwargs):
+            calls.append((route.path, kwargs.get("json") or {}))
+            if route.path.endswith("/prepare"):
+                return {"upload_id": "u1", "presigned_url": "https://x/y", "expires_in": 3600}
+            return {"image_id": "i1", "url": "qqbot-media://image/v1/tok", "ttl": 100}
+
+    event = types.SimpleNamespace(
+        bot=types.SimpleNamespace(api=types.SimpleNamespace(_http=_HTTP()))
+    )
+
+    original = media._put_presigned
+    media._put_presigned = lambda url, data: "etagmd5"
+    try:
+        png = b"\x89PNG\r\n\x1a\n" + b"x" * 128
+        url = asyncio.run(media.upload_image(event, png, None, cleanup=False))
+    finally:
+        media._put_presigned = original
+
+    assert url == "qqbot-media://image/v1/tok"
+    assert calls[0][0].endswith("/v2/media-images/prepare")
+    assert any(c[0].endswith("/v2/media-images/complete") for c in calls)
+    # prepare 的 md5/sha1 必须按图片内容算，平台会校验
+    assert calls[0][1]["md5"] == hashlib.md5(png).hexdigest()
+    assert calls[0][1]["sha1"] == hashlib.sha1(png).hexdigest()
+    assert calls[0][1]["content_type"] == "image/png"
+
+
+def test_media_upload_survives_api_failure() -> None:
+    """接口炸了要返回 None，不能把异常抛给命令。"""
+
+    import sys
+    import types
+
+    from astrbot_plugin_task_list import media
+
+    fake_botpy = types.ModuleType("botpy")
+    fake_http = types.ModuleType("botpy.http")
+    fake_http.Route = lambda method, path, **kw: types.SimpleNamespace(method=method, path=path)
+    fake_botpy.http = fake_http
+    sys.modules["botpy"] = fake_botpy
+    sys.modules["botpy.http"] = fake_http
+
+    class _HTTP:
+        async def request(self, route, **kwargs):
+            raise RuntimeError("接口挂了")
+
+    event = types.SimpleNamespace(
+        bot=types.SimpleNamespace(api=types.SimpleNamespace(_http=_HTTP()))
+    )
+    assert asyncio.run(media.upload_image(event, b"png", None)) is None
+
+
+def _fake_botpy() -> None:
+    """装一个最小假 botpy，让 media._api 里的 Route 能构造出来。"""
+
+    import sys
+    import types
+
+    fake_botpy = types.ModuleType("botpy")
+    fake_http = types.ModuleType("botpy.http")
+    fake_http.Route = lambda method, path, **kw: types.SimpleNamespace(
+        method=method, path=path
+    )
+    fake_botpy.http = fake_http
+    sys.modules["botpy"] = fake_botpy
+    sys.modules["botpy.http"] = fake_http
+
+
+def _fake_event(handler) -> object:
+    import types
+
+    class _HTTP:
+        async def request(self, route, **kwargs):
+            return await handler(route, kwargs)
+
+    return types.SimpleNamespace(
+        bot=types.SimpleNamespace(api=types.SimpleNamespace(_http=_HTTP()))
+    )
+
+
+def test_cleanup_keeps_newest_and_spares_other_plugins() -> None:
+    """清理只保留最近几张，且只动本插件前缀的素材。"""
+
+    from astrbot_plugin_task_list import media
+
+    _fake_botpy()
+    deleted: list[str] = []
+
+    async def handler(route, kwargs):
+        if route.method == "GET":
+            return {
+                "images": [
+                    {"image_id": "a5", "file_name": "task_list_5.png", "created_at": 50},
+                    {"image_id": "a4", "file_name": "task_list_4.png", "created_at": 40},
+                    {"image_id": "a3", "file_name": "task_list_3.png", "created_at": 30},
+                    {"image_id": "a2", "file_name": "task_list_2.png", "created_at": 20},
+                    {"image_id": "bal", "file_name": "balance_board.png", "created_at": 10},
+                ],
+                "next_cursor": "",
+                "total": 5,
+            }
+        if route.method == "DELETE":
+            deleted.append(route.path)
+            return {}
+        return {}
+
+    event = _fake_event(handler)
+    cache = media.MediaCache(Path(tempfile.mkdtemp()) / "m.json")
+    cache.put("k2", "qqbot-media://a2", "a2")
+    cache.put("k5", "qqbot-media://a5", "a5")
+
+    removed = asyncio.run(media.cleanup_images(event, cache, keep=3))
+
+    assert removed == 1, removed
+    assert any("a2" in d for d in deleted)
+    assert not any("bal" in d for d in deleted), "别的插件的素材绝不能删"
+    assert not any("a5" in d for d in deleted), "最新的要留着"
+    # 删掉的图片必须同步清缓存，否则下次会拿死链接去发消息
+    assert cache.get("k2") is None
+    assert cache.get("k5") == "qqbot-media://a5"
+
+
+def test_upload_runs_cleanup_after_success() -> None:
+    """上传成功后要顺手清理，把素材库稳定在 KEEP_IMAGES 张。"""
+
+    from astrbot_plugin_task_list import media
+
+    _fake_botpy()
+    seen: list[str] = []
+
+    async def handler(route, kwargs):
+        seen.append(route.method + " " + route.path)
+        if route.path.endswith("/prepare"):
+            return {"upload_id": "u1", "presigned_url": "https://x"}
+        if route.method == "GET":
+            return {"images": [], "next_cursor": "", "total": 0}
+        if route.method == "DELETE":
+            return {}
+        return {"image_id": "i1", "url": "qqbot-media://new", "ttl": 1}
+
+    original = media._put_presigned
+    media._put_presigned = lambda url, data: "etag"
+    try:
+        url = asyncio.run(
+            media.upload_image(_fake_event(handler), b"png", None)
+        )
+    finally:
+        media._put_presigned = original
+
+    assert url == "qqbot-media://new"
+    assert any(s.startswith("GET /v2/media-images") for s in seen), "上传后要查询并清理"
+
+
+def test_upload_recovers_from_quota_limit() -> None:
+    """prepare 撞 40035007 时，先清理再重试一次。"""
+
+    from astrbot_plugin_task_list import media
+
+    _fake_botpy()
+    prepare_calls = 0
+    deleted: list[str] = []
+
+    async def handler(route, kwargs):
+        nonlocal prepare_calls
+        if route.path.endswith("/prepare"):
+            prepare_calls += 1
+            if prepare_calls == 1:
+                raise RuntimeError("api error 40035007 图片数量超过上限")
+            return {"upload_id": "u1", "presigned_url": "https://x"}
+        if route.method == "GET":
+            return {
+                "images": [
+                    {"image_id": "old1", "file_name": "task_list_1.png", "created_at": 30},
+                    {"image_id": "old2", "file_name": "task_list_2.png", "created_at": 20},
+                ],
+                "next_cursor": "",
+                "total": 2,
+            }
+        if route.method == "DELETE":
+            deleted.append(route.path)
+            return {}
+        return {"image_id": "i1", "url": "qqbot-media://new", "ttl": 1}
+
+    original = media._put_presigned
+    media._put_presigned = lambda url, data: "etag"
+    try:
+        url = asyncio.run(
+            media.upload_image(_fake_event(handler), b"png", None)
+        )
+    finally:
+        media._put_presigned = original
+
+    assert url == "qqbot-media://new"
+    assert prepare_calls == 2, "撞上限后应重试一次"
+    assert len(deleted) == 1, "keep=1 时只留最新一张，旧的要删掉"
+
+
+def test_image_markdown_format() -> None:
+    """内联图片语法要带尺寸，客户端才按原尺寸展开而不是缩略图。"""
+
+    from astrbot_plugin_task_list.media import image_markdown
+
+    out = image_markdown("qqbot-media://image/v1/tok", 1080, 1636)
+    assert out == "![未来任务列表 #1080px #1636px](qqbot-media://image/v1/tok)"
+
+
 def test_render_text_contains_entries() -> None:
     out = render_text(_sample_data())
     assert "未来任务列表" in out
@@ -289,8 +587,8 @@ def test_cache_ttl_expires() -> None:
 def test_config_schema_is_valid_json() -> None:
     schema_path = PLUGIN_DIR / "_conf_schema.json"
     raw = json.loads(schema_path.read_text(encoding="utf-8"))
-    assert raw["output_mode"]["default"] == "image", "默认必须是图片模式"
-    assert raw["output_mode"]["options"] == ["image", "text"]
+    assert raw["output_mode"]["default"] == "auto", "默认应为自动模式"
+    assert raw["output_mode"]["options"] == ["auto", "image", "text", "markdown"]
     assert raw["image_cache"]["type"] == "bool"
     assert raw["image_cache"]["default"] is True
     assert raw["admin_only"]["default"] is True, "admin_only 默认应为开启"

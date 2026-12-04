@@ -11,11 +11,11 @@
 
 </div>
 
-> **项目状态：稳定可用。** 单一职责，39 个测试覆盖。接口随 AstrBot 定时任务模块变化时可能需要适配。
+> **项目状态：稳定可用。** 单一职责，55 个测试覆盖。接口随 AstrBot 定时任务模块变化时可能需要适配。
 
 AstrBot 的定时任务散在各处：AI 通过 `future_task` 建的、WebUI 里手填的、插件自己注册的。想知道「接下来会跑什么、谁建的、会不会发错群」，以前只能翻日志。
 
-发一条 `/任务列表`，插件读出所有待执行任务，按「一次性」「循环」分区渲染成图片。
+发一条 `/任务列表`，插件读出所有待执行任务，按「一次性」「循环」分区渲染成图片。QQ 官方机器人上会自动改发 markdown 卡片——图片内联展开，比图片附件的缩略图大得多。
 
 <div align="center">
 
@@ -72,7 +72,7 @@ pip install -r astrbot_plugin_task_list/requirements.txt
 
 | 命令 | 说明 |
 | --- | --- |
-| `/任务列表` | 列出全部待执行任务，按分区渲染成图片 |
+| `/任务列表` | 列出全部待执行任务，按分区渲染成图片（QQ 官方机器人发 markdown 卡片） |
 
 命令**默认仅限 AstrBot 管理员**使用，由 `admin_only` 控制。关闭后所有用户可用。
 
@@ -80,7 +80,8 @@ pip install -r astrbot_plugin_task_list/requirements.txt
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `output_mode` | string | `image` | `image` 出图，`text` 纯文本 |
+| `output_mode` | string | `auto` | `auto` 按平台判断，`image` 出图，`text` 纯文本，`markdown` 发卡片 |
+| `markdown_image` | bool | `true` | markdown 卡片里内联图片；上传失败自动退回文字 |
 | `image_cache` | bool | `true` | 内容未变化时复用上次的图片 |
 | `cache_max_mb` | int | `32` | 缓存上限，按最久未使用淘汰；`0` 不限制 |
 | `cache_ttl_hours` | int | `168` | 缓存有效期；`0` 不过期 |
@@ -101,11 +102,13 @@ flowchart LR
     D --> E{内容指纹}
     E -- 命中 --> F[复用上次 PNG]
     E -- 未命中 --> G[渲染并缓存]
-    F --> H[发送]
+    F --> H{平台判断}
     G --> H
+    H -- QQ 官方 --> I[上传素材并内联进 markdown]
+    H -- 其他平台 --> J[发图片]
 ```
 
-从 APScheduler 读实时任务列表（不用异步回写的数据库副本），判定来源与分区，按配置时区换算并格式化成展示文本，再渲染。内容未变化时复用上次的图。
+从 APScheduler 读实时任务列表（不用异步回写的数据库副本），判定来源与分区，按配置时区换算并格式化成展示文本，再渲染。内容未变化时复用上次的图。QQ 官方机器人会把图上传到素材库、内联进 markdown 卡片，避免被压成缩略图。
 
 来源判定规则、时间语义与缓存指纹的构成见 [docs/BEHAVIOR.md](docs/BEHAVIOR.md)。
 

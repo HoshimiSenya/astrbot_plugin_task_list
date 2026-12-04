@@ -142,11 +142,21 @@ class FakeContext:
 
 
 class FakeEvent:
-    def __init__(self, umo: str = "aiocqhttp:GroupMessage:123", admin: bool = True) -> None:
+    def __init__(
+        self,
+        umo: str = "aiocqhttp:GroupMessage:123",
+        admin: bool = True,
+        platform: str = "aiocqhttp",
+    ) -> None:
         self.unified_msg_origin = umo
         self._admin = admin
+        self._platform = platform
         self.stopped = False
         self.results: list[tuple[str, str]] = []
+        self.markdown_flags: list[bool | None] = []
+
+    def get_platform_name(self) -> str:
+        return self._platform
 
     def stop_event(self) -> None:
         self.stopped = True
@@ -155,8 +165,15 @@ class FakeEvent:
         return self._admin
 
     def plain_result(self, text: str):
-        self.results.append(("text", text))
-        return ("text", text)
+        event = self
+
+        class _Result:
+            def use_markdown(self, use: bool | None = True):
+                event.markdown_flags.append(use)
+                return self
+
+        event.results.append(("text", text))
+        return _Result()
 
     def image_result(self, path: str):
         self.results.append(("image", path))
@@ -169,10 +186,9 @@ def _make_plugin(context: Any, config: dict | None = None):
 
 
 async def _run_command(plugin, event) -> list[tuple[str, str]]:
-    out = []
-    async for item in plugin.cmd_task_list(event):
-        out.append(item)
-    return out
+    async for _item in plugin.cmd_task_list(event):
+        pass
+    return event.results
 
 
 # ─────────────────────── 用例 ───────────────────────
@@ -259,6 +275,109 @@ def test_live_next_run_wins_over_stale_db() -> None:
     )
     # 2026-11-23 07:30 UTC 就是北京时间同一天的 15:30，周一。
     assert data.entries[0].next_run_text == "11-23 周一 15:30", data.entries[0].next_run_text
+
+
+def test_qq_official_uses_markdown_by_default() -> None:
+    """auto 模式下，QQ 官方机器人走 markdown 卡片并打上 use_markdown(True)。"""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        plugin = _make_plugin(FakeContext(_jobs()), {})
+        _patch_data_dir(plugin, tmp)
+        event = FakeEvent(platform="qq_official")
+        results = asyncio.run(_run_command(plugin, event))
+
+        assert results[0][0] == "text", results
+        assert results[0][1].startswith("# ") and "未来任务列表" in results[0][1].split("\n")[0]
+        assert "## **・**循环提醒" in results[0][1]
+        assert event.markdown_flags == [True], "必须显式标记 use_markdown(True)"
+
+
+def test_other_platform_still_uses_image() -> None:
+    """非 QQ 官方平台（aiocqhttp）保持图片输出，不发 markdown。"""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        plugin = _make_plugin(FakeContext(_jobs()), {})
+        _patch_data_dir(plugin, tmp)
+        if not plugin._render_available:
+            return
+        event = FakeEvent(platform="aiocqhttp")
+        results = asyncio.run(_run_command(plugin, event))
+        assert results[0][0] == "image", results
+        assert event.markdown_flags == [], "非 markdown 平台不该打标记"
+
+
+def test_force_text_mode_overrides_markdown() -> None:
+    """显式选文字模式时，即使 QQ 官方平台也不发 markdown。"""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        plugin = _make_plugin(FakeContext(_jobs()), {"output_mode": "text"})
+        _patch_data_dir(plugin, tmp)
+        event = FakeEvent(platform="qq_official")
+        results = asyncio.run(_run_command(plugin, event))
+        assert results[0][0] == "text"
+        assert not results[0][1].startswith("# "), "文字模式不该输出 markdown"
+        assert event.markdown_flags == []
+
+
+def test_force_markdown_on_any_platform() -> None:
+    """显式选 markdown 模式时，任何平台都发 markdown。"""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        plugin = _make_plugin(FakeContext(_jobs()), {"output_mode": "markdown"})
+        _patch_data_dir(plugin, tmp)
+        event = FakeEvent(platform="aiocqhttp")
+        results = asyncio.run(_run_command(plugin, event))
+        assert results[0][1].startswith("# ") and "未来任务列表" in results[0][1].split("\n")[0]
+        assert event.markdown_flags == [True]
+
+
+def test_qq_official_embeds_image_when_upload_succeeds() -> None:
+    """素材上传成功时，markdown 内容是内联图片，而不是文字列表。"""
+
+    import sys
+    import types
+
+    from astrbot_plugin_task_list import media
+
+    # 假的 botpy，让 media._api 里的 Route 能构造出来
+    fake_botpy = types.ModuleType("botpy")
+    fake_http = types.ModuleType("botpy.http")
+    fake_http.Route = lambda method, path, **kw: types.SimpleNamespace(method=method, path=path)
+    fake_botpy.http = fake_http
+    sys.modules["botpy"] = fake_botpy
+    sys.modules["botpy.http"] = fake_http
+
+    with tempfile.TemporaryDirectory() as tmp:
+        plugin = _make_plugin(FakeContext(_jobs()), {})
+        _patch_data_dir(plugin, tmp)
+        if not plugin._render_available:
+            return
+
+        class _HTTP:
+            async def request(self, route, **kwargs):
+                if route.path.endswith("/prepare"):
+                    return {"upload_id": "u1", "presigned_url": "https://x/y"}
+                return {"image_id": "i1", "url": "qqbot-media://image/v1/tok", "ttl": 1}
+
+        event = FakeEvent(platform="qq_official")
+        event.bot = types.SimpleNamespace(
+            api=types.SimpleNamespace(_http=_HTTP())
+        )
+
+        original = media._put_presigned
+        media._put_presigned = lambda url, data: "etag"
+        try:
+            results = asyncio.run(_run_command(plugin, event))
+        finally:
+            media._put_presigned = original
+
+        text = results[0][1]
+        assert text.startswith("!["), text[:80]
+        assert "qqbot-media://image/v1/tok" in text
+        from astrbot_plugin_task_list.render import CANVAS_W
+
+        assert f"#{CANVAS_W}px" in text, "必须带尺寸，客户端才按原尺寸展开"
+        assert event.markdown_flags == [True]
 
 
 def test_text_mode_outputs_plain_text() -> None:
@@ -437,12 +556,16 @@ def _patch_data_dir(plugin: Any, tmp: str) -> None:
     """把缓存目录指到临时目录，避免测试污染真实插件数据目录。"""
 
     from astrbot_plugin_task_list.cache import ImageCache
+    from astrbot_plugin_task_list.media import MediaCache
 
     plugin.image_cache = ImageCache(
         Path(tmp) / "image_cache",
         enabled=plugin.config.get("image_cache", True) is not False,
         max_bytes=8 * 1024 * 1024,
     )
+    # 媒体引用缓存同样要隔离：上个用例上传成功的 qqbot-media 链接
+    # 会留在缓存里，让本用例误以为上传也成功了。
+    plugin.media_cache = MediaCache(Path(tmp) / "media_cache.json")
 
 
 def _run_all() -> int:

@@ -23,6 +23,8 @@ from astrbot.api.star import Context, Star
 
 from .cache import ImageCache
 from .models import RenderOptions, TaskListData
+from .markdown import render_markdown
+from .media import MediaCache, image_markdown, upload_image
 from .tasks import collect_tasks
 from .text import render_text
 
@@ -31,6 +33,13 @@ PLUGIN_DISPLAY_NAME = "任务列表"
 
 # 只有这一个命令。修改这里就等于增加命令，别改。
 COMMAND_NAME = "任务列表"
+
+# 原生支持 markdown 卡片的消息平台。QQ 官方机器人走 msg_type=2 通道，
+# 发 markdown 比发图片省资源，也比纯文本好看。
+MARKDOWN_PLATFORMS = frozenset({"qq_official"})
+
+# QQ 素材引用缓存（qqbot-media://），和图片缓存放同一个插件数据目录。
+MEDIA_CACHE_FILE = "media_cache.json"
 
 DEFAULT_CACHE_MAX_MB = 32
 DEFAULT_CACHE_TTL_HOURS = 168
@@ -63,6 +72,20 @@ def _config_str(config: Any, key: str, default: str = "") -> str:
 
     value = config.get(key, default)
     return default if value is None else str(value)
+
+
+def _png_size(png: bytes) -> tuple[int, int]:
+    """读 PNG 尺寸，用来给 markdown 图片写 #宽px #高px。"""
+
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png)) as image:
+            return image.size
+    except Exception:  # noqa: BLE001 - 拿不到尺寸就用画布宽度兜底
+        return (1080, 1600)
 
 
 def _plugin_data_dir() -> Path:
@@ -98,6 +121,9 @@ class TaskListPlugin(Star):
             ttl_hours=float(self.cache_ttl_hours),
         )
 
+        # QQ 素材引用缓存：同一张图只上传一次，之后反复用同一个 qqbot-media:// 链接。
+        self.media_cache = MediaCache(_plugin_data_dir().parent / MEDIA_CACHE_FILE)
+
         # 渲染层依赖 Pillow 和字体。两者都可能在精简系统上缺失，
         # 这里先探一次，缺了就整场走文字，避免每次命令都抛异常刷日志。
         self._render_available = self._probe_render()
@@ -114,12 +140,23 @@ class TaskListPlugin(Star):
 
         event.stop_event()
 
-        wants_image = _config_str(self.config, "output_mode", "image").strip().lower() != "text"
+        # 只有明确选文字时才不出图；auto 在非 markdown 平台上也按图片处理。
+        mode = _config_str(self.config, "output_mode", "auto").strip().lower()
+        wants_image = mode != "text"
         if _config_bool(self.config, "admin_only", True) and not event.is_admin():
             yield event.plain_result("这个命令仅管理员可用。")
             return
 
         data = await self._collect(event)
+
+        if self._should_use_markdown(event):
+            markdown_text = await self._markdown_output(event, data)
+            if markdown_text:
+                # use_markdown(True) 告诉适配器走原生 markdown 通道。
+                # 平台若拒绝（例如未开通权限），适配器内部会自己回退成纯文本。
+                yield event.plain_result(markdown_text).use_markdown(True)
+                return
+
         options = self._render_options()
 
         if wants_image and self._render_available:
@@ -132,6 +169,56 @@ class TaskListPlugin(Star):
             return
 
         yield event.plain_result(render_text(data))
+
+    # ────────────────────────── 输出模式判定 ──────────────────────────
+
+    def _should_use_markdown(self, event: AstrMessageEvent) -> bool:
+        """判断这次该不该用 markdown 卡片输出。
+
+        判定顺序：
+        1. 显式配置 markdown -> 用；
+        2. 显式配置 image/text -> 不用，尊重用户选择；
+        3. auto（默认）-> 看平台是否原生支持 markdown。
+
+        做成 auto 而不是「检测到就强制」，是因为 platform_meta.name 只反映
+        适配器类型，不代表这个机器人真开通了 markdown 权限——留个开关能覆盖。
+        """
+
+        mode = _config_str(self.config, "output_mode", "auto").strip().lower()
+        if mode == "markdown":
+            return True
+        if mode in {"image", "text"}:
+            return False
+        try:
+            platform_name = str(event.get_platform_name() or "").strip().lower()
+        except Exception:  # noqa: BLE001 - 老版本事件对象可能没有这个方法
+            return False
+        return platform_name in MARKDOWN_PLATFORMS
+
+    async def _markdown_output(self, event: AstrMessageEvent, data: TaskListData) -> str:
+        """拼 markdown 消息：优先把渲染好的图片内联进去，失败则退回纯文字 markdown。
+
+        QQ 客户端发图片附件时显示的是缩略图，很小；写进 markdown 的
+        ![...](qqbot-media://...) 才能按原尺寸展开，所以这里多绕一步上传。
+        """
+
+        if self._render_available and _config_bool(self.config, "markdown_image", True):
+            try:
+                options = self._render_options()
+                image_path = await self._render_cached(data, options)
+                if image_path is not None:
+                    png = await asyncio.to_thread(image_path.read_bytes)
+                    url = await upload_image(event, png, self.media_cache)
+                    if url:
+                        width, height = _png_size(png)
+                        return image_markdown(url, width, height)
+                    logger.warning(
+                        f"{LOG_PREFIX} 素材上传失败，本次退回文字 markdown（图片模式仍可用）"
+                    )
+            except Exception:  # noqa: BLE001 - 图发不出去就退回文字，不能让命令失败
+                logger.debug(f"{LOG_PREFIX} markdown 内联图片失败，退回文字 markdown", exc_info=True)
+
+        return render_markdown(data)
 
     # ────────────────────────── 采集 ──────────────────────────
 

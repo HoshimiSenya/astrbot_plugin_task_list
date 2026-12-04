@@ -2,17 +2,28 @@
   "output_mode": {
     "type": "string",
     "description": "输出模式",
-    "hint": "图片模式把任务列表渲染成一张图片发送；文字模式直接发送纯文本。渲染失败时会自动回退成文字输出。",
+    "hint": "自动：QQ 官方机器人发 markdown 卡片，其他平台发图片。也可手动指定图片、文字或 markdown。",
     "obvious_hint": true,
-    "default": "image",
+    "default": "auto",
     "options": [
+      "auto",
       "image",
-      "text"
+      "text",
+      "markdown"
     ],
     "labels": [
+      "自动（推荐）",
       "图片模式",
-      "文字模式"
+      "文字模式",
+      "Markdown 卡片"
     ]
+  },
+  "markdown_image": {
+    "type": "bool",
+    "description": "markdown 内联图片",
+    "hint": "开启后，QQ 官方机器人的 markdown 消息里直接内联渲染好的图片（按原尺寸展开，比附件缩略图大得多）；上传失败会自动退回文字 markdown。",
+    "obvious_hint": true,
+    "default": true
   },
   "image_cache": {
     "type": "bool",
